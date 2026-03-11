@@ -20,6 +20,8 @@
 #include <Arduino_GFX_Library.h>
 #include <XPT2046_Touchscreen.h>
 #include "mbedtls/sha1.h"
+#include "mbedtls/pkcs5.h"
+#include "mbedtls/md.h"
 #include "esp_wifi.h"
 #include <math.h>
 
@@ -43,20 +45,93 @@
 #define TARGET_CH   6
 
 // ── Level system ──────────────────────────────────────────────────────────────
-#define MAX_LEVEL 5
-static const uint32_t LEVEL_MAX[MAX_LEVEL+1] = {
+// Levels 0-5  : SHA1 brute-force (integers)
+// Levels 6-11 : WPA2-PMKID passphrase recovery
+#define SHA1_MAX_LEVEL   5
+#define PMKID_BASE_LEVEL 6
+#define PMKID_MAX_LEVEL  5   // within PMKID mode (0-5)
+#define OVERALL_MAX_LEVEL 11 // combined cap for touch cycling
+#define MAX_LEVEL SHA1_MAX_LEVEL  // kept for SHA1 arrays below
+
+static const uint32_t LEVEL_MAX[6] = {
     9999UL, 99999UL, 999999UL, 9999999UL, 99999999UL, 999999999UL
 };
-static const char* LEVEL_LABEL[MAX_LEVEL+1] = {
-    "10K", "100K", "1M", "10M", "100M", "1B"
+static const char* LEVEL_LABEL[12] = {
+    "10K","100K","1M","10M","100M","1B",    // SHA1 levels 0-5
+    "P50","P100","P150","P200","P250","P300" // PMKID levels 6-11
 };
+// Word-pool depth for each PMKID level (within PMKID mode 0-5)
+static const uint16_t PMKID_LEVEL_WORDS[6] = { 50, 100, 150, 200, 250, 300 };
 
-// ── Vendor IE — OUI=48:54:00  Type=0x01  Payload: level(1) + hash(40) ────────
-#define VIE_OUI0     0x48
-#define VIE_OUI1     0x54
-#define VIE_OUI2     0x00
-#define VIE_TYPE     0x01
-#define VIE_HASH_LEN 40
+// ── Wordlist — shared with WorkerC3node (MUST be identical) ──────────────────
+// Ordered most-common first so lower PMKID levels are easier to crack.
+static const char* const WORDLIST[300] = {
+    /* 0-49 : PMKID level-0 pool */
+    "password","123456","password1","12345678","qwerty","abc123","monkey",
+    "1234567","letmein","dragon","111111","baseball","iloveyou","master",
+    "sunshine","shadow","princess","welcome","computer","football",
+    "batman","superman","trustno1","ranger","mustang","michael","jessica",
+    "charlie","cheese","hunter","jordan","buster","secret","butter",
+    "hockey","george","daniel","andrew","summer","joshua","winter",
+    "thomas","purple","orange","coffee","flower","guitar","soccer","tennis",
+    "admin",
+    /* 50-99 : PMKID level-1 pool */
+    "hello","testing","killer","cowboys","raiders","eagles","tigers",
+    "pirates","wizard","ninja","merlin","robert","silver","golden",
+    "driver","united","packers","vikings","broncos","steelers","yankees",
+    "monkey1","turkey","magnum","dragon1","iloveyou1","password2","pass",
+    "guest","login","user","root","testtest","demo","admin123",
+    "password123","qwerty123","football1","michael1","jessica1","jennifer",
+    "corvette","thunder","america","freedom","liberty","justice",
+    "diamond","crystal","bronze",
+    /* 100-149 : PMKID level-2 pool */
+    "network","server","router","switch","gateway","packet","signal",
+    "cipher","hacker","matrix","system","kernel","thread","socket",
+    "python","java123","linux","windows","android","laptop","tablet",
+    "cloud","email","github","gitlab","docker","mysql","mongodb",
+    "nginx","apache","ubuntu","debian","centos","fedora","morning",
+    "evening","sunday","monday","january","december","birthday","holiday",
+    "weekend","christmas","swimming","running","cycling","fishing",
+    "hiking","camping",
+    /* 150-199 : PMKID level-3 pool */
+    "cooking","reading","writing","drawing","painting","violin","trumpet",
+    "boxing","karate","william","richard","charles","edward","arthur",
+    "walter","phoenix","warrior","shadow1","ghost","phantom","spirit",
+    "legend","galaxy","cosmos","nebula","horizon","sunrise","sunset",
+    "rainbow","lightning","tornado","cyclone","typhoon","tsunami",
+    "volcano","mountain","valley","desert","forest","jungle","river",
+    "ocean","beach","island","harbor","castle","palace","temple",
+    "church","school",
+    /* 200-249 : PMKID level-4 pool */
+    "college","office","project","mission","captain","colonel","general",
+    "admiral","pilot","mechanic","engineer","manager","director",
+    "president","einstein","newton","darwin","galileo","tesla","edison",
+    "feynman","hawking","turing","curie","venus","mars","saturn",
+    "jupiter","neptune","mercury","apollo","aurora","eclipse","comet",
+    "falcon","condor","hawk","raven","tiger","panther","cheetah",
+    "jaguar","leopard","cougar","dolphin","shark","whale","cobra",
+    "viper","mamba",
+    /* 250-299 : PMKID level-5 pool */
+    "cellar","anchor","bottle","candle","dagger","empire","frozen",
+    "goblin","herald","inferno","jester","knight","lancer","mermaid",
+    "nimbus","oracle","pilgrim","quarry","rescue","summit","tundra",
+    "umbra","vortex","walrus","xenon","zephyr","abacus","beacon",
+    "cipher1","delta","enigma","fusion","glacier","igloo","kelvin",
+    "labyrinth","meteor","nexus","prism","quantum","radius","spiral",
+    "torque","vector","warden","zenith","alpha","bravo","echo","foxtrot"
+};
+#define WORDLIST_SIZE 300
+
+// ── Vendor IE — OUI=48:54:00
+// Type=0x01  SHA1: level(1)+hash(40)        elen=45
+// Type=0x02  PMKID: level(1)+client_mac(6)+pmkid(16)+ssid_len(1)+ssid(N)
+#define VIE_OUI0       0x48
+#define VIE_OUI1       0x54
+#define VIE_OUI2       0x00
+#define VIE_TYPE_SHA1  0x01
+#define VIE_TYPE_PMKID 0x02
+#define VIE_TYPE       VIE_TYPE_SHA1  // kept for existing struct
+#define VIE_HASH_LEN   40
 
 // ── Colors ────────────────────────────────────────────────────────────────────
 #define C(r,g,b) ((uint16_t)(((uint16_t)((r)&0xF8)<<8)|((uint16_t)((g)&0xFC)<<3)|((b)>>3)))
@@ -120,11 +195,29 @@ struct __attribute__((packed)) HashVendorIE {
     uint8_t element_id = 0xDD;
     uint8_t length     = 3 + 1 + 1 + VIE_HASH_LEN;  // OUI+type+level+hash = 45
     uint8_t oui[3]     = { VIE_OUI0, VIE_OUI1, VIE_OUI2 };
-    uint8_t oui_type   = VIE_TYPE;
+    uint8_t oui_type   = VIE_TYPE_SHA1;
     uint8_t level      = 0;
     uint8_t hash[VIE_HASH_LEN];
 };
 static HashVendorIE vendorIE;
+
+struct __attribute__((packed)) PMKIDVendorIE {
+    uint8_t element_id = 0xDD;
+    uint8_t length;          // filled before use: 3+1+1+6+16+1+ssid_len
+    uint8_t oui[3]     = { VIE_OUI0, VIE_OUI1, VIE_OUI2 };
+    uint8_t oui_type   = VIE_TYPE_PMKID;
+    uint8_t level      = 0;
+    uint8_t client_mac[6];
+    uint8_t pmkid[16];
+    uint8_t ssid_len;
+    uint8_t ssid[32];
+};
+static PMKIDVendorIE pmkidIE;
+
+// ── PMKID challenge state ─────────────────────────────────────────────────────
+static uint8_t  pmkidBytes[16];
+static uint8_t  challengeClientMAC[6];
+static uint16_t chosenWordIdx = 0;
 
 // ── Animation state ───────────────────────────────────────────────────────────
 static float   sigPhase    = 0.0f;
@@ -155,24 +248,88 @@ static void sha1ToHex(const char* input, char* hexOut41) {
     for (int i = 0; i < 20; i++) snprintf(hexOut41 + i*2, 3, "%02x", digest[i]);
 }
 
+// ── PMKID ─────────────────────────────────────────────────────────────────────
+// pmkid_out must be 16 bytes.  Returns 0 on success.
+static int computePMKID(const char* passphrase, const char* ssid,
+                        const uint8_t* ap_mac, const uint8_t* client_mac,
+                        uint8_t* pmkid_out) {
+    uint8_t pmk[32];
+    // PMK = PBKDF2-HMAC-SHA1(passphrase, ssid, 4096, 32)
+    mbedtls_md_context_t ctx;
+    const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
+    mbedtls_md_init(&ctx);
+    mbedtls_md_setup(&ctx, info, 1);
+    int ret = mbedtls_pkcs5_pbkdf2_hmac(&ctx,
+        (const uint8_t*)passphrase, strlen(passphrase),
+        (const uint8_t*)ssid,       strlen(ssid),
+        4096, 32, pmk);
+    mbedtls_md_free(&ctx);
+    if (ret != 0) return ret;
+    // PMKID = HMAC-SHA1(PMK, "PMK Name" || AP_MAC || STA_MAC)[0:16]
+    uint8_t data[20];
+    memcpy(data,      "PMK Name", 8);
+    memcpy(data +  8, ap_mac,     6);
+    memcpy(data + 14, client_mac, 6);
+    uint8_t hmac_out[20];
+    mbedtls_md_hmac(info, pmk, 32, data, 20, hmac_out);
+    memcpy(pmkid_out, hmac_out, 16);
+    return 0;
+}
+
 // ── Vendor IE ─────────────────────────────────────────────────────────────────
 static void applyVendorIE() {
     esp_wifi_set_vendor_ie(false, WIFI_VND_IE_TYPE_BEACON, WIFI_VND_IE_ID_0, nullptr);
-    vendorIE.level = currentLevel;
-    memcpy(vendorIE.hash, challengeHash, VIE_HASH_LEN);
-    esp_wifi_set_vendor_ie(true, WIFI_VND_IE_TYPE_BEACON, WIFI_VND_IE_ID_0, &vendorIE);
+    if (currentLevel < PMKID_BASE_LEVEL) {
+        // SHA1 mode
+        vendorIE.level = currentLevel;
+        memcpy(vendorIE.hash, challengeHash, VIE_HASH_LEN);
+        esp_wifi_set_vendor_ie(true, WIFI_VND_IE_TYPE_BEACON, WIFI_VND_IE_ID_0, &vendorIE);
+    } else {
+        // PMKID mode — build IE dynamically (variable SSID length)
+        uint8_t pmkidLevel = (uint8_t)(currentLevel - PMKID_BASE_LEVEL);
+        uint8_t ssid_len   = (uint8_t)strlen(TARGET_SSID);
+        pmkidIE.length     = 3 + 1 + 1 + 6 + 16 + 1 + ssid_len;
+        pmkidIE.level      = pmkidLevel;
+        memcpy(pmkidIE.client_mac, challengeClientMAC, 6);
+        memcpy(pmkidIE.pmkid,      pmkidBytes, 16);
+        pmkidIE.ssid_len   = ssid_len;
+        memcpy(pmkidIE.ssid, TARGET_SSID, ssid_len);
+        esp_wifi_set_vendor_ie(true, WIFI_VND_IE_TYPE_BEACON, WIFI_VND_IE_ID_0, &pmkidIE);
+    }
 }
 
 static void generateChallenge() {
-    challengeValue = esp_random() % (LEVEL_MAX[currentLevel] + 1);
-    char buf[12];
-    snprintf(buf, sizeof(buf), "%u", challengeValue);
-    sha1ToHex(buf, challengeHash);
+    if (currentLevel < PMKID_BASE_LEVEL) {
+        // ── SHA1 mode ─────────────────────────────────────────────────────────
+        challengeValue = esp_random() % (LEVEL_MAX[currentLevel] + 1);
+        char buf[12];
+        snprintf(buf, sizeof(buf), "%u", challengeValue);
+        sha1ToHex(buf, challengeHash);
+        Serial.printf("[TARGET] SHA1 L%d  value=%u  hash=%s\n",
+                      currentLevel, challengeValue, challengeHash);
+    } else {
+        // ── PMKID mode ────────────────────────────────────────────────────────
+        uint8_t pmkidLevel = (uint8_t)(currentLevel - PMKID_BASE_LEVEL);
+        uint16_t poolSize  = PMKID_LEVEL_WORDS[pmkidLevel];
+        chosenWordIdx      = (uint16_t)(esp_random() % poolSize);
+        const char* passphrase = WORDLIST[chosenWordIdx];
+        // Random fake client MAC (unicast)
+        esp_fill_random(challengeClientMAC, 6);
+        challengeClientMAC[0] &= 0xFE;
+        // AP MAC from the softAP interface
+        uint8_t apMAC[6];
+        esp_wifi_get_mac(WIFI_IF_AP, apMAC);
+        // Compute PMKID
+        computePMKID(passphrase, TARGET_SSID, apMAC, challengeClientMAC, pmkidBytes);
+        // Build a hex string of the PMKID for the display ticker
+        for (int i = 0; i < 16; i++) snprintf(challengeHash + i*2, 3, "%02x", pmkidBytes[i]);
+        challengeHash[32] = '\0';
+        Serial.printf("[TARGET] PMKID L%d  word#%u (%s)  pmkid=%s\n",
+                      pmkidLevel, chosenWordIdx, passphrase, challengeHash);
+    }
     sigPhase = 0; wavePhase = 0; tickOffset = 0; tickCounter = 0;
     waveBufHead = 0; waveBufFull = false;
     memset(waveBuf, 0, sizeof(waveBuf));
-    Serial.printf("[TARGET] L%d  value=%u  hash=%s\n",
-                  currentLevel, challengeValue, challengeHash);
     applyVendorIE();
 }
 
@@ -188,8 +345,14 @@ static void drawStatic() {
     gfx->print("HashCYD TARGET");
     gfx->setTextColor(COL_YELLOW, COL_HDR);
     gfx->setCursor(110, HDR_Y + 5);
-    char lbl[16];
-    snprintf(lbl, sizeof(lbl), "LVL %d  [%s]", currentLevel, LEVEL_LABEL[currentLevel]);
+    char lbl[24];
+    bool isPMKID = (currentLevel >= PMKID_BASE_LEVEL);
+    if (isPMKID) {
+        uint8_t pl = (uint8_t)(currentLevel - PMKID_BASE_LEVEL);
+        snprintf(lbl, sizeof(lbl), "PMKID L%d [%s]", pl, LEVEL_LABEL[currentLevel]);
+    } else {
+        snprintf(lbl, sizeof(lbl), "SHA1 L%d [%s]", currentLevel, LEVEL_LABEL[currentLevel]);
+    }
     gfx->print(lbl);
     gfx->setTextColor(COL_CYAN, COL_HDR);
     gfx->setCursor(220, HDR_Y + 5);
@@ -204,14 +367,22 @@ static void drawStatic() {
     // Right panel labels
     gfx->setTextColor(COL_YELLOW, COL_BG);
     gfx->setCursor(VAL_X, VAL_Y);
-    gfx->print("CHALLENGE");
+    if (currentLevel >= PMKID_BASE_LEVEL)
+        gfx->print("WPA2-PMKID");
+    else
+        gfx->print("CHALLENGE");
     gfx->setTextColor(COL_GRAY, COL_BG);
     gfx->setCursor(VAL_X, VAL_Y + 60);
     char info[28];
     snprintf(info, sizeof(info), "SSID: %s", TARGET_SSID);
     gfx->print(info);
     gfx->setCursor(VAL_X, VAL_Y + 70);
-    snprintf(info, sizeof(info), "CH%d  Space: %s", TARGET_CH, LEVEL_LABEL[currentLevel]);
+    if (currentLevel >= PMKID_BASE_LEVEL) {
+        uint8_t pl = (uint8_t)(currentLevel - PMKID_BASE_LEVEL);
+        snprintf(info, sizeof(info), "CH%d Pool:%s", TARGET_CH, LEVEL_LABEL[currentLevel]);
+    } else {
+        snprintf(info, sizeof(info), "CH%d  Space: %s", TARGET_CH, LEVEL_LABEL[currentLevel]);
+    }
     gfx->print(info);
 
     // Left panel label
@@ -236,12 +407,25 @@ static void drawStatic() {
 // ── Challenge value ───────────────────────────────────────────────────────────
 static void drawChallengeValue() {
     gfx->fillRect(VAL_X, VAL_Y + 12, 118, 44, COL_BG);
-    gfx->setTextSize(3);
-    gfx->setTextColor(COL_ORANGE, COL_BG);
-    gfx->setCursor(VAL_X, VAL_Y + 14);
-    char valStr[12];
-    snprintf(valStr, sizeof(valStr), "%u", challengeValue);
-    gfx->print(valStr);
+    if (currentLevel >= PMKID_BASE_LEVEL) {
+        // Show first 8 hex bytes of PMKID (16 chars) on two small lines
+        gfx->setTextSize(1);
+        gfx->setTextColor(COL_ORANGE, COL_BG);
+        gfx->setCursor(VAL_X, VAL_Y + 14);
+        char part[17];
+        memcpy(part, challengeHash, 16); part[16] = '\0';
+        gfx->print(part);
+        gfx->setCursor(VAL_X, VAL_Y + 24);
+        memcpy(part, challengeHash + 16, 16); part[16] = '\0';
+        gfx->print(part);
+    } else {
+        gfx->setTextSize(3);
+        gfx->setTextColor(COL_ORANGE, COL_BG);
+        gfx->setCursor(VAL_X, VAL_Y + 14);
+        char valStr[12];
+        snprintf(valStr, sizeof(valStr), "%u", challengeValue);
+        gfx->print(valStr);
+    }
 }
 
 // ── Signal bars ───────────────────────────────────────────────────────────────
@@ -298,7 +482,8 @@ static void drawHashTicker() {
 // ── HTTP endpoint: advance level (called by CommandNode after solve) ──────────
 static void handleAdvance() {
     targetServer.send(200, "application/json", "{\"ok\":true}");
-    if (currentLevel < MAX_LEVEL) currentLevel++;
+    if (currentLevel < OVERALL_MAX_LEVEL) currentLevel++;
+    else currentLevel = 0;  // wrap back to SHA1 level 0
     generateChallenge();
     drawStatic();
     drawChallengeValue();
@@ -313,7 +498,7 @@ void setup() {
     pinMode(TFT_BL, OUTPUT);
     digitalWrite(TFT_BL, HIGH);
     gfx->begin();
-    gfx->invertDisplay(true);  // inverted panel
+    gfx->invertDisplay(true);   // inverted panel variant
     gfx->fillScreen(COL_BG);
     gfx->setTextColor(COL_CYAN, COL_BG);
     gfx->setTextSize(2);
@@ -402,7 +587,8 @@ void loop() {
         touch.getPoint();
         if (now - touchDebounce > 1200) {
             touchDebounce = now;
-            if (currentLevel < MAX_LEVEL) currentLevel++;
+            if (currentLevel < OVERALL_MAX_LEVEL) currentLevel++;
+            else currentLevel = 0;
             generateChallenge();
             drawStatic();
             drawChallengeValue();

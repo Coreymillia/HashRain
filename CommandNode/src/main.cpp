@@ -57,12 +57,14 @@
 
 // ── Vendor IE identifiers ─────────────────────────────────────────────────────
 // OUI 48:54:00 ('H','T','\0')  Type=0x01
-// Payload: level(1) + hash(40) = 41 bytes  →  elen = OUI(3)+type(1)+level(1)+hash(40) = 45
-#define VIE_OUI0     0x48
-#define VIE_OUI1     0x54
-#define VIE_OUI2     0x00
-#define VIE_TYPE     0x01
-#define VIE_HASH_LEN 40
+// SHA1 payload: level(1) + hash(40) = 41 bytes  →  elen = OUI(3)+type(1)+level(1)+hash(40) = 45
+// PMKID payload: level(1)+client_mac(6)+pmkid(16)+ssid_len(1)+ssid(N)  → elen = 28+N
+#define VIE_OUI0       0x48
+#define VIE_OUI1       0x54
+#define VIE_OUI2       0x00
+#define VIE_TYPE_SHA1  0x01
+#define VIE_TYPE_PMKID 0x02
+#define VIE_HASH_LEN   40
 
 // ── Level system ──────────────────────────────────────────────────────────────
 #define MAX_LEVEL 5
@@ -172,9 +174,16 @@ static volatile uint32_t isrPktN         = 0;
 static volatile bool     isrTargetSeen   = false;
 static volatile bool     pendingMACValid  = false;
 static uint8_t           pendingMAC[6]   = {};
+// SHA1 pending
 static volatile bool     pendingHashValid = false;
 static char              pendingHashBuf[41] = {};
-static volatile uint8_t  pendingLevel     = 0;   // level byte from vendor IE
+static volatile uint8_t  pendingLevel     = 0;
+// PMKID pending
+static volatile bool     pendingPMKIDValid = false;
+static uint8_t           pendingPMKIDBuf[16]       = {};
+static uint8_t           pendingClientMACBuf[6]    = {};
+static char              pendingPMKIDSsid[33]       = {};
+static volatile uint8_t  pendingPMKIDLevel          = 0;
 
 // ── Target state ──────────────────────────────────────────────────────────────
 static bool    targetKnown   = false;
@@ -183,19 +192,36 @@ static char    targetMACStr[18] = "??:??:??:??:??:??";
 static volatile int8_t targetRSSI = 0;
 
 // ── Cluster state ─────────────────────────────────────────────────────────────
+enum ChallengeMode { CM_SHA1, CM_PMKID };
 static Worker       workers[MAX_WORKERS];
 static int          workerCount    = 0;
 static int          nextWorkerID   = 1;
 static Chunk        chunks[MAX_CHUNKS];
 static int          totalChunks    = 0;
 static int          completedChunks = 0;
-static char         challengeHash[41] = "";
+static char         challengeHash[41] = "";  // SHA1 hex  OR  PMKID hex (32 chars)
 static ClusterPhase phase           = PH_SNIFFING;
 static ClusterPhase prevPhase       = PH_SNIFFING;
-static uint32_t     foundValue      = 0;
+static uint32_t     foundValue      = 0;    // integer (SHA1) or word index (PMKID)
+static char         foundPassphrase[64] = ""; // PMKID: passphrase reported by winning worker
 static int          foundByWorker   = -1;
 static unsigned long clusterStart   = 0;
 static uint8_t      clusterLevel    = 0;
+static ChallengeMode clusterMode    = CM_SHA1;
+// PMKID challenge details (passed through to workers in /task)
+static char         challengeClientMACStr[18] = "";
+static char         challengeAPMACStr[18]     = "";
+static char         challengeSSID[33]         = "";
+// PMKID chunk size (word indices)
+#define PMKID_CHUNK_WORDS 10
+static const uint16_t PMKID_LEVEL_WORDS[6] = { 50, 100, 150, 200, 250, 300 };
+
+// ── Custom wordlist (uploaded via /upload_wordlist) ───────────────────────────
+#define CUSTOM_MAX_WORDS  500
+#define CUSTOM_MAX_WORD_LEN 33
+static bool customWordlistActive          = false;
+static int  customWordCount               = 0;
+static char customWordBuf[CUSTOM_MAX_WORDS][CUSTOM_MAX_WORD_LEN];
 
 // ── History ring-buffers ──────────────────────────────────────────────────────
 static uint32_t histPkts[HIST_W];
@@ -273,25 +299,48 @@ static void IRAM_ATTR onPromisc(void* buf, wifi_promiscuous_pkt_type_t ptype) {
 
     targetRSSI    = (int8_t)pkt->rx_ctrl.rssi;
     isrTargetSeen = true;
-    if (pendingHashValid) return;
+    if (pendingHashValid || pendingPMKIDValid) return;
 
     // Walk IEs: look for vendor IE with our OUI+type
-    // New structure: OUI(3) + type(1) + level(1) + hash(40)  → elen=45
     uint32_t off = 36;
     while (off + 1 < sig_len) {
         uint8_t tag  = f[off];
         uint8_t elen = f[off + 1];
         if (off + 2 + (uint32_t)elen > sig_len) break;
-        if (tag == 0xDD && elen >= 45 &&
-            f[off+2]==VIE_OUI0 && f[off+3]==VIE_OUI1 &&
-            f[off+4]==VIE_OUI2 && f[off+5]==VIE_TYPE) {
-            portENTER_CRITICAL_ISR(&sniffMux);
-            pendingLevel = f[off+6];                        // level byte
-            memcpy(pendingHashBuf, &f[off+7], VIE_HASH_LEN); // hash shifted +1
-            pendingHashBuf[VIE_HASH_LEN] = '\0';
-            pendingHashValid = true;
-            portEXIT_CRITICAL_ISR(&sniffMux);
-            break;
+
+        if (tag == 0xDD && elen >= 5 &&
+            f[off+2]==VIE_OUI0 && f[off+3]==VIE_OUI1 && f[off+4]==VIE_OUI2) {
+
+            uint8_t vie_type = f[off+5];
+
+            if (vie_type == VIE_TYPE_SHA1 && elen >= 45 &&
+                !pendingHashValid && !pendingPMKIDValid) {
+                // SHA1 challenge: off+6=level, off+7..+46=hash(40)
+                portENTER_CRITICAL_ISR(&sniffMux);
+                pendingLevel = f[off+6];
+                memcpy(pendingHashBuf, &f[off+7], VIE_HASH_LEN);
+                pendingHashBuf[VIE_HASH_LEN] = '\0';
+                pendingHashValid = true;
+                portEXIT_CRITICAL_ISR(&sniffMux);
+                break;
+
+            } else if (vie_type == VIE_TYPE_PMKID && elen >= 30 &&
+                       !pendingHashValid && !pendingPMKIDValid) {
+                // PMKID challenge: off+6=level, off+7..+12=client_mac,
+                //                  off+13..+28=pmkid, off+29=ssid_len, off+30..=ssid
+                uint8_t slen = f[off+29];
+                if (off + 30 + (uint32_t)slen > sig_len) break;
+                if (slen > 32) slen = 32;
+                portENTER_CRITICAL_ISR(&sniffMux);
+                pendingPMKIDLevel = f[off+6];
+                memcpy(pendingClientMACBuf, &f[off+7],  6);
+                memcpy(pendingPMKIDBuf,     &f[off+13], 16);
+                memcpy(pendingPMKIDSsid,    &f[off+30], slen);
+                pendingPMKIDSsid[slen] = '\0';
+                pendingPMKIDValid = true;
+                portEXIT_CRITICAL_ISR(&sniffMux);
+                break;
+            }
         }
         off += 2 + elen;
     }
@@ -323,16 +372,30 @@ static void pushHistory() {
 
 // ── Chunk management ──────────────────────────────────────────────────────────
 static void buildChunks() {
-    uint32_t searchMax = LEVEL_MAX[clusterLevel];
-    uint32_t chunkSize = LEVEL_CHUNK[clusterLevel];
     totalChunks = 0; completedChunks = 0;
-    uint32_t cur = 0;
-    while (totalChunks < MAX_CHUNKS) {
-        uint32_t end = cur + chunkSize - 1;
-        if (end > searchMax) end = searchMax;
-        chunks[totalChunks++] = { cur, end, false, false };
-        if (end >= searchMax) break;
-        cur += chunkSize;
+    if (clusterMode == CM_SHA1) {
+        uint32_t searchMax = LEVEL_MAX[clusterLevel];
+        uint32_t chunkSize = LEVEL_CHUNK[clusterLevel];
+        uint32_t cur = 0;
+        while (totalChunks < MAX_CHUNKS) {
+            uint32_t end = cur + chunkSize - 1;
+            if (end > searchMax) end = searchMax;
+            chunks[totalChunks++] = { cur, end, false, false };
+            if (end >= searchMax) break;
+            cur += chunkSize;
+        }
+    } else {
+        // PMKID: chunks are word-index ranges
+        uint16_t poolSize = customWordlistActive
+            ? (uint16_t)customWordCount
+            : PMKID_LEVEL_WORDS[clusterLevel];
+        uint32_t cur = 0;
+        while (totalChunks < MAX_CHUNKS && cur < poolSize) {
+            uint32_t end = cur + PMKID_CHUNK_WORDS - 1;
+            if (end >= poolSize) end = poolSize - 1;
+            chunks[totalChunks++] = { cur, end, false, false };
+            cur += PMKID_CHUNK_WORDS;
+        }
     }
 }
 
@@ -365,14 +428,11 @@ static Worker* findWorker(int id) {
 static void clusterReset() {
     for (int i = 0; i < MAX_WORKERS; i++)
         if (workers[i].active) workers[i].wstate = Worker::IDLE;
-    foundByWorker = -1; foundValue = 0;
-    // NOTE: challengeHash is intentionally NOT cleared here.
-    // Keeping it prevents the same beacon hash from immediately restarting
-    // the crack. A new cluster only starts when the TargetNode broadcasts
-    // a different hash (i.e. the user taps it to advance the level).
+    foundByWorker = -1; foundValue = 0; foundPassphrase[0] = '\0';
     totalChunks = 0; completedChunks = 0;
     portENTER_CRITICAL(&sniffMux);
-    pendingHashValid = false;
+    pendingHashValid  = false;
+    pendingPMKIDValid = false;
     portEXIT_CRITICAL(&sniffMux);
     phase = targetKnown ? PH_LOCKED : PH_SNIFFING;
     needFullRedraw = true;
@@ -418,16 +478,54 @@ static void handleTask() {
     w->chunkEnd     = chunks[ci].end;
     w->assignedAt   = millis();
     w->wstate       = Worker::WORKING;
-    char resp[128];
-    snprintf(resp, sizeof(resp),
-        "{\"start\":%u,\"end\":%u,\"target_hash\":\"%s\",\"done\":false}",
-        chunks[ci].start, chunks[ci].end, challengeHash);
+
+    char resp[768];
+    if (clusterMode == CM_SHA1) {
+        snprintf(resp, sizeof(resp),
+            "{\"mode\":\"sha1\",\"start\":%u,\"end\":%u,"
+            "\"target_hash\":\"%s\",\"done\":false}",
+            chunks[ci].start, chunks[ci].end, challengeHash);
+    } else if (!customWordlistActive) {
+        // Standard PMKID — workers look up words by index in their hardcoded list
+        snprintf(resp, sizeof(resp),
+            "{\"mode\":\"pmkid\",\"start\":%u,\"end\":%u,"
+            "\"ssid\":\"%s\",\"ap_mac\":\"%s\","
+            "\"client_mac\":\"%s\",\"target_pmkid\":\"%s\",\"done\":false}",
+            chunks[ci].start, chunks[ci].end,
+            challengeSSID, challengeAPMACStr,
+            challengeClientMACStr, challengeHash);
+    } else {
+        // Custom wordlist PMKID — embed words[] array so workers use them directly
+        char wordsJson[520];
+        int  wpos = 0;
+        wordsJson[wpos++] = '[';
+        for (uint32_t wi = chunks[ci].start;
+             wi <= chunks[ci].end && wi < (uint32_t)customWordCount; wi++) {
+            if (wi > chunks[ci].start) wordsJson[wpos++] = ',';
+            wordsJson[wpos++] = '"';
+            const char* w = customWordBuf[wi];
+            int wlen = strlen(w);
+            memcpy(wordsJson + wpos, w, wlen);
+            wpos += wlen;
+            wordsJson[wpos++] = '"';
+        }
+        wordsJson[wpos++] = ']';
+        wordsJson[wpos]   = '\0';
+        snprintf(resp, sizeof(resp),
+            "{\"mode\":\"pmkid\",\"start\":%u,\"end\":%u,"
+            "\"words\":%s,"
+            "\"ssid\":\"%s\",\"ap_mac\":\"%s\","
+            "\"client_mac\":\"%s\",\"target_pmkid\":\"%s\",\"done\":false}",
+            chunks[ci].start, chunks[ci].end, wordsJson,
+            challengeSSID, challengeAPMACStr,
+            challengeClientMACStr, challengeHash);
+    }
     server.send(200, "application/json", resp);
 }
 
 static void handleResult() {
     if (!server.hasArg("plain")) { server.send(400); return; }
-    StaticJsonDocument<128> req;
+    StaticJsonDocument<192> req;
     if (deserializeJson(req, server.arg("plain"))) { server.send(400); return; }
     int      wid   = req["worker_id"] | -1;
     bool     found = req["found"]     | false;
@@ -443,12 +541,53 @@ static void handleResult() {
     w->wstate = Worker::IDLE;
     if (found && phase == PH_RUNNING) {
         phase = PH_SOLVED; foundValue = val; foundByWorker = wid;
-        Serial.printf("[CC] SOLVED! W%d value=%u level=%d\n", wid, val, clusterLevel);
+        if (clusterMode == CM_PMKID)
+            strlcpy(foundPassphrase, req["passphrase"] | "?", sizeof(foundPassphrase));
+        Serial.printf("[CC] SOLVED! W%d value=%u mode=%s\n",
+                      wid, val, clusterMode==CM_PMKID ? "PMKID" : "SHA1");
     } else if (!found && completedChunks >= totalChunks && phase == PH_RUNNING) {
         phase = PH_EXHAUSTED;
-        Serial.printf("[CC] EXHAUSTED at level %d\n", clusterLevel);
+        Serial.printf("[CC] EXHAUSTED mode=%s level=%d\n",
+                      clusterMode==CM_PMKID ? "PMKID" : "SHA1", clusterLevel);
     }
     server.send(200, "application/json", "{\"ok\":true}");
+    needFullRedraw = true;
+}
+
+// ── Custom wordlist upload ─────────────────────────────────────────────────────
+// POST /upload_wordlist  body: plain text, one word per line (max 500 words)
+static void handleUploadWordlist() {
+    if (!server.hasArg("plain")) {
+        server.send(400, "application/json", "{\"error\":\"no body\"}");
+        return;
+    }
+    const String& body = server.arg("plain");
+    customWordCount = 0;
+    int start = 0;
+    int blen  = (int)body.length();
+    for (int i = 0; i <= blen && customWordCount < CUSTOM_MAX_WORDS; i++) {
+        if (i == blen || body[i] == '\n' || body[i] == '\r') {
+            // Trim trailing \r / \n
+            int end = i;
+            while (end > start && (body[end-1] == '\r' || body[end-1] == '\n')) end--;
+            int len = end - start;
+            if (len > 0) {
+                if (len >= CUSTOM_MAX_WORD_LEN) len = CUSTOM_MAX_WORD_LEN - 1;
+                memcpy(customWordBuf[customWordCount], body.c_str() + start, len);
+                customWordBuf[customWordCount][len] = '\0';
+                customWordCount++;
+            }
+            start = i + 1;
+        }
+    }
+    customWordlistActive = (customWordCount > 0);
+    // Reset any running cluster so the new wordlist takes effect immediately
+    if (phase == PH_RUNNING || phase == PH_SOLVED || phase == PH_EXHAUSTED)
+        clusterReset();
+    char resp[64];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"count\":%d}", customWordCount);
+    server.send(200, "application/json", resp);
+    Serial.printf("[CC] Custom wordlist loaded: %d words\n", customWordCount);
     needFullRedraw = true;
 }
 
@@ -482,8 +621,9 @@ static void drawHeader() {
     gfx->print(ps);
     gfx->setTextColor(COL_CYAN, bg);
     gfx->setCursor(76, HDR_Y + 4);
-    char buf[32];
-    snprintf(buf, sizeof(buf), "L%d W:%d S:%d", clusterLevel, workerCount, solvedCount);
+    char buf[36];
+    const char* modeStr = (clusterMode==CM_PMKID) ? "PMKID" : "SHA1";
+    snprintf(buf, sizeof(buf), "%s L%d W:%d S:%d", modeStr, clusterLevel, workerCount, solvedCount);
     gfx->print(buf);
     gfx->setTextColor(COL_GRAY, bg);
     gfx->setCursor(200, HDR_Y + 4);
@@ -546,7 +686,7 @@ static void drawDotChart() {
 static void drawTargetStrip() {
     gfx->fillRect(0, TGT_Y, SCR_W, TGT_H, COL_BG);
     gfx->setTextSize(1);
-    char line[48];
+    char line[52];
     if (targetKnown)
         snprintf(line, sizeof(line), "%s  %ddBm", targetMACStr, (int)targetRSSI);
     else
@@ -554,23 +694,35 @@ static void drawTargetStrip() {
     gfx->setTextColor(COL_CYAN, COL_BG);
     gfx->setCursor(2, TGT_Y + 2); gfx->print(line);
     if (challengeHash[0]) {
-        gfx->setTextColor(COL_GREEN, COL_BG);
-        gfx->setCursor(2, TGT_Y + 12); gfx->print(challengeHash);
+        gfx->setTextColor(clusterMode==CM_PMKID ? COL_YELLOW : COL_GREEN, COL_BG);
+        gfx->setCursor(2, TGT_Y + 12);
+        if (clusterMode == CM_PMKID) {
+            // Show "PMKID:" + first 24 hex chars
+            char pmkSnip[32];
+            snprintf(pmkSnip, sizeof(pmkSnip), "PMKID:%.24s", challengeHash);
+            gfx->print(pmkSnip);
+        } else {
+            gfx->print(challengeHash);
+        }
     } else {
         gfx->setTextColor(COL_GRAY, COL_BG);
-        gfx->setCursor(2, TGT_Y + 12); gfx->print("Waiting for vendor IE hash...");
+        gfx->setCursor(2, TGT_Y + 12); gfx->print("Waiting for vendor IE...");
     }
     gfx->setCursor(2, TGT_Y + 22);
     switch (phase) {
         case PH_SNIFFING:   gfx->setTextColor(COL_GRAY,   COL_BG); gfx->print("SNIFFING  tap=reset"); break;
-        case PH_LOCKED:     gfx->setTextColor(COL_YELLOW, COL_BG); gfx->print("LOCKED  waiting for hash..."); break;
+        case PH_LOCKED:     gfx->setTextColor(COL_YELLOW, COL_BG); gfx->print("LOCKED  waiting for challenge..."); break;
         case PH_RUNNING: {
             int pct = totalChunks ? completedChunks * 100 / totalChunks : 0;
-            snprintf(line, sizeof(line), "RUNNING %d%%  tap=reset", pct);
+            const char* modeStr = (clusterMode==CM_PMKID) ? "PMKID" : "SHA1";
+            snprintf(line, sizeof(line), "%s RUNNING %d%%  tap=reset", modeStr, pct);
             gfx->setTextColor(COL_GREEN, COL_BG); gfx->print(line); break;
         }
         case PH_SOLVED:
-            snprintf(line, sizeof(line), "SOLVED val=%u W%d  tap=reset", foundValue, foundByWorker);
+            if (clusterMode == CM_PMKID)
+                snprintf(line, sizeof(line), "SOLVED pass=%s W%d  tap=reset", foundPassphrase, foundByWorker);
+            else
+                snprintf(line, sizeof(line), "SOLVED val=%u W%d  tap=reset", foundValue, foundByWorker);
             gfx->setTextColor(COL_GREEN, COL_BG); gfx->print(line); break;
         case PH_EXHAUSTED:  gfx->setTextColor(COL_RED, COL_BG); gfx->print("EXHAUSTED  tap=reset"); break;
     }
@@ -609,8 +761,11 @@ static void drawStats() {
     unsigned long elapsed = (phase==PH_RUNNING||phase==PH_SOLVED||phase==PH_EXHAUSTED)
                             ? (millis() - clusterStart) / 1000 : 0;
     int pct = totalChunks ? completedChunks * 100 / totalChunks : 0;
-    char buf[56];
-    snprintf(buf, sizeof(buf), "L%d  %d/%d chunks  %d%%  %dW  %lus  192.168.5.1",
+    char buf[64];
+    const char* wlLabel = (clusterMode==CM_PMKID && customWordlistActive) ? "CUST" : "";
+    snprintf(buf, sizeof(buf), "%s%sL%d  %d/%d chunks  %d%%  %dW  %lus  192.168.5.1",
+             (clusterMode==CM_PMKID ? "PMKID" : "SHA1"),
+             customWordlistActive ? "-CUST " : " ",
              clusterLevel, completedChunks, totalChunks, pct, workerCount, elapsed);
     gfx->print(buf);
 }
@@ -645,12 +800,15 @@ static void drawSolvedOverlay() {
     gfx->setCursor(OVL_X + 22, OVL_Y + 8);
     gfx->print("SOLVED!");
 
-    // Level + value
+    // Level + value / passphrase
     gfx->setTextSize(1);
     gfx->setTextColor(COL_YELLOW, bg);
     gfx->setCursor(OVL_X + 8, OVL_Y + 44);
-    char buf[40];
-    snprintf(buf, sizeof(buf), "Level %d  value = %u", clusterLevel, foundValue);
+    char buf[48];
+    if (clusterMode == CM_PMKID)
+        snprintf(buf, sizeof(buf), "PMKID L%d  pass = %s", clusterLevel, foundPassphrase);
+    else
+        snprintf(buf, sizeof(buf), "SHA1 L%d  value = %u", clusterLevel, foundValue);
     gfx->print(buf);
 
     // Worker credit
@@ -783,6 +941,7 @@ void setup() {
     server.on("/register",        HTTP_POST, handleRegister);
     server.on("/task",            HTTP_GET,  handleTask);
     server.on("/result",          HTTP_POST, handleResult);
+    server.on("/upload_wordlist", HTTP_POST, handleUploadWordlist);
     server.on("/register_target", HTTP_POST, handleRegisterTarget);
     server.begin();
 
@@ -825,7 +984,7 @@ void loop() {
         needFullRedraw = true;
     }
 
-    // Process pending hash from ISR
+    // Process pending hash from ISR (SHA1 mode)
     if (targetKnown && pendingHashValid) {
         char tmpHash[41];
         uint8_t tmpLevel;
@@ -835,6 +994,7 @@ void loop() {
         pendingHashValid = false;
         portEXIT_CRITICAL(&sniffMux);
         if (strcmp(tmpHash, challengeHash) != 0 && phase == PH_LOCKED) {
+            clusterMode  = CM_SHA1;
             clusterLevel = (tmpLevel <= MAX_LEVEL) ? tmpLevel : MAX_LEVEL;
             memcpy(challengeHash, tmpHash, 41);
             for (int i = 0; i < MAX_WORKERS; i++)
@@ -842,7 +1002,47 @@ void loop() {
             buildChunks();
             phase = PH_RUNNING; clusterStart = millis();
             foundValue = 0; foundByWorker = -1;
-            Serial.printf("[CC] Level %d  Challenge: %s\n", clusterLevel, challengeHash);
+            Serial.printf("[CC] SHA1 L%d  hash: %s\n", clusterLevel, challengeHash);
+            needFullRedraw = true;
+        }
+    }
+
+    // Process pending PMKID from ISR (PMKID mode)
+    if (targetKnown && pendingPMKIDValid) {
+        uint8_t  tmpPMKID[16], tmpClientMAC[6], tmpLevel;
+        char     tmpSSID[33];
+        portENTER_CRITICAL(&sniffMux);
+        memcpy(tmpPMKID,     pendingPMKIDBuf,     16);
+        memcpy(tmpClientMAC, pendingClientMACBuf,  6);
+        memcpy(tmpSSID,      pendingPMKIDSsid,    33);
+        tmpLevel = pendingPMKIDLevel;
+        pendingPMKIDValid = false;
+        portEXIT_CRITICAL(&sniffMux);
+        // Build hex string of PMKID for comparison and display
+        char newHex[33];
+        for (int i = 0; i < 16; i++) snprintf(newHex + i*2, 3, "%02x", tmpPMKID[i]);
+        newHex[32] = '\0';
+        if (strcmp(newHex, challengeHash) != 0 && phase == PH_LOCKED) {
+            clusterMode  = CM_PMKID;
+            clusterLevel = (tmpLevel <= MAX_LEVEL) ? tmpLevel : MAX_LEVEL;
+            memcpy(challengeHash, newHex, 33);
+            // Store details for /task responses
+            strlcpy(challengeSSID, tmpSSID, sizeof(challengeSSID));
+            snprintf(challengeClientMACStr, sizeof(challengeClientMACStr),
+                     "%02x:%02x:%02x:%02x:%02x:%02x",
+                     tmpClientMAC[0],tmpClientMAC[1],tmpClientMAC[2],
+                     tmpClientMAC[3],tmpClientMAC[4],tmpClientMAC[5]);
+            snprintf(challengeAPMACStr, sizeof(challengeAPMACStr),
+                     "%02x:%02x:%02x:%02x:%02x:%02x",
+                     targetMAC[0],targetMAC[1],targetMAC[2],
+                     targetMAC[3],targetMAC[4],targetMAC[5]);
+            for (int i = 0; i < MAX_WORKERS; i++)
+                if (workers[i].active) workers[i].wstate = Worker::IDLE;
+            buildChunks();
+            phase = PH_RUNNING; clusterStart = millis();
+            foundValue = 0; foundByWorker = -1; foundPassphrase[0] = '\0';
+            Serial.printf("[CC] PMKID L%d  ssid=%s  pmkid=%s\n",
+                          clusterLevel, challengeSSID, challengeHash);
             needFullRedraw = true;
         }
     }
